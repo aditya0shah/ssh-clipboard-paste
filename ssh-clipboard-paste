@@ -1,0 +1,118 @@
+#!/bin/bash
+# Upload the macOS clipboard (copied Finder files, or else an image) to an SSH host and
+# type the remote paths into the active iTerm2 session. Run as an iTerm2 coprocess:
+#   ssh-clipboard-paste HOST [FALLBACK_HOST]
+# HOST and FALLBACK_HOST must reach the same account, for example a VPN alias and a LAN alias.
+# SSH_PASTE_DIR sets the upload directory, relative to the remote home (default .cache/ssh-paste).
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+log="$HOME/Library/Logs/ssh-clipboard-paste.log"
+fail() {
+  /usr/bin/osascript -e "display notification \"Upload failed. See $log\" with title \"SSH clipboard paste\"" >/dev/null 2>&1 || true
+}
+mkdir -p "$HOME/Library/Logs"
+exec 2>>"$log"
+trap fail ERR
+echo "$(date '+%F %T') ssh-clipboard-paste $*" >&2
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: ssh-clipboard-paste HOST [FALLBACK_HOST]" >&2
+  fail
+  exit 2
+fi
+for host in "$@"; do
+  if [[ -z "$host" || "$host" == -* || "$host" == *[[:space:]]* ]]; then
+    echo "Expected an SSH host or alias, got: $host" >&2
+    fail
+    exit 2
+  fi
+done
+remote_dir=${SSH_PASTE_DIR:-.cache/ssh-paste}
+# The directory goes into a remote shell command, so allow only plain relative paths.
+if [[ "$remote_dir" == /* || "$remote_dir" == *..* || "$remote_dir" == *[^a-zA-Z0-9._/-]* ]]; then
+  echo "SSH_PASTE_DIR must be a relative path of letters, digits, '.', '_', '-' and '/'" >&2
+  fail
+  exit 2
+fi
+
+work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/ssh-clipboard-paste.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+# Read file URLs from the clipboard first. Only files explicitly copied are sent,
+# never the current Finder selection.
+/usr/bin/osascript -l JavaScript - "$work/files" <<'JXA' >/dev/null
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+  var options = $.NSMutableDictionary.alloc.init;
+  options.setObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+  var urls = $.NSPasteboard.generalPasteboard.readObjectsForClassesOptions(
+    $.NSArray.arrayWithObject($.NSURL), options);
+  var paths = [];
+  if (urls) {
+    for (var i = 0; i < urls.count; i++) {
+      var path = ObjC.unwrap(urls.objectAtIndex(i).path);
+      if (/[\x00-\x1f\x7f]/.test(path)) throw Error('Unsupported control character in file name');
+      paths.push(path);
+    }
+  }
+  var manifest = paths.length ? paths.join('\n') + '\n' : '';
+  if (!$(manifest).dataUsingEncoding($.NSUTF8StringEncoding).writeToFileAtomically(argv[0], true)) {
+    throw Error('Unable to write clipboard manifest');
+  }
+}
+JXA
+files=()
+while IFS= read -r file; do
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    echo "Not a readable regular file: $file" >&2
+    fail
+    exit 1
+  fi
+  files+=("$file")
+done < "$work/files"
+if [[ ${#files[@]} -eq 0 ]]; then
+  if ! command -v pngpaste >/dev/null; then
+    echo "No files on the clipboard, and pngpaste is missing for images (brew install pngpaste)" >&2
+    fail
+    exit 1
+  fi
+  pngpaste "$work/clipboard.png"
+  files+=("$work/clipboard.png")
+fi
+
+batch=$(/usr/bin/uuidgen)
+remote_paths=()
+index=0
+# Each file streams to NAME.part and is renamed once complete, so a reader never sees half a file.
+# The remote shell prints the absolute path, which the paste uses.
+upload() {
+  /usr/bin/ssh -T -o BatchMode=yes -o ConnectTimeout=5 "$1" \
+    "umask 077 && cd && mkdir -p '$remote_dir' && cd '$remote_dir' && cat > '$remote_name.part' && mv '$remote_name.part' '$remote_name' && printf '%s/%s' \"\$PWD\" '$remote_name'" \
+    < "$file"
+}
+for file in "${files[@]}"; do
+  index=$((index + 1))
+  name=${file##*/}
+  name=${name//[^a-zA-Z0-9._-]/_}
+  remote_name="$batch-$index-${name:0:180}"
+  uploaded=false
+  for host in "$@"; do
+    if remote_path=$(upload "$host"); then
+      uploaded=true
+      break
+    fi
+  done
+  # Remote shell startup output would corrupt the path, so accept only a clean absolute path.
+  if [[ "$uploaded" != true || "$remote_path" != /* || "$remote_path" == *[^a-zA-Z0-9/._-]* ]]; then
+    echo "Upload failed, or the remote shell printed extra output: ${remote_path:-}" >&2
+    fail
+    exit 1
+  fi
+  remote_paths+=("$remote_path")
+done
+
+# Type the paths only after every upload succeeds, as one bracketed paste. Never press Enter.
+printf '\033[200~'
+printf '%s ' "${remote_paths[@]}"
+printf '\033[201~'
